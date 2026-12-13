@@ -1,12 +1,19 @@
 # .github/workflows/dotnet-release.yml
 # Reusable workflow for building and releasing .NET projects
+#
+# Two modes, picked automatically:
+#   * the repository has a release.json in its root -> the build is done by scripts/dotnet-release.ps1
+#     (-FromTag), the same tool used locally: project, runtimes, single-file, self-contained, Debian
+#     packages and the version check all come from release.json. The inputs project-path, runtime,
+#     self-contained and ready-to-run are ignored in this mode.
+#   * no release.json -> the original inline steps (single runtime, driven by the inputs below).
 name: Build and Release .NET Project
 
 on:
   workflow_call:
     inputs:
       project-path:
-        description: 'Path to .csproj file (e.g., src/MyApp/MyApp.csproj)'
+        description: 'Path to .csproj file (e.g., src/MyApp/MyApp.csproj) - ignored when release.json exists'
         required: false
         type: string
         default: '**/*.csproj'
@@ -16,17 +23,17 @@ on:
         type: string
         default: '10.0.x'
       runtime:
-        description: 'Runtime identifier (win-x64, linux-x64, etc.)'
+        description: 'Runtime identifier (win-x64, linux-x64, etc.) - ignored when release.json exists'
         required: false
         type: string
         default: 'win-x64'
       self-contained:
-        description: 'Build as self-contained'
+        description: 'Build as self-contained - ignored when release.json exists'
         required: false
         type: boolean
         default: false
       ready-to-run:
-        description: 'Enable ReadyToRun compilation'
+        description: 'Enable ReadyToRun compilation - ignored when release.json exists (use PublishArgs there)'
         required: false
         type: boolean
         default: false
@@ -35,25 +42,106 @@ on:
         required: false
         type: boolean
         default: true
+      tools-ref:
+        description: 'Branch or tag of this .github repository to take scripts/dotnet-release*.ps1 from'
+        required: false
+        type: string
+        default: 'main'
 
 jobs:
   build-and-release:
     runs-on: windows-latest
-    
+
     steps:
     - name: Checkout code
       uses: actions/checkout@v4
       with:
         fetch-depth: 0  # Full history for MinVer
         fetch-tags: true
-    
+
     - name: Setup .NET
       uses: actions/setup-dotnet@v4
       with:
         dotnet-version: ${{ inputs.dotnet-version }}
-    
+
+    - name: Detect mode
+      id: mode
+      shell: pwsh
+      run: |
+        $useConfig = Test-Path 'release.json'
+        "release-json=$($useConfig.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+        if ($useConfig) { Write-Host 'release.json found - building with dotnet-release.ps1 (workflow inputs for project/runtime are ignored).' }
+        else { Write-Host 'No release.json - using the inline build steps.' }
+
+    # ------------------------------------------------------------------ release.json mode
+    - name: Checkout release tools
+      if: steps.mode.outputs.release-json == 'true'
+      uses: actions/checkout@v4
+      with:
+        repository: ${{ github.repository_owner }}/.github
+        ref: ${{ inputs.tools-ref }}
+        path: .release-tools
+        fetch-depth: 1
+        persist-credentials: false
+
+    - name: Move release tools out of the workspace
+      if: steps.mode.outputs.release-json == 'true'
+      shell: pwsh
+      run: |
+        # keep them out of the project tree (web projects glob every file under the root into publish)
+        $dest = Join-Path $env:RUNNER_TEMP 'release-tools'
+        Move-Item '.release-tools/scripts' $dest
+        Remove-Item '.release-tools' -Recurse -Force
+        "RELEASE_TOOLS=$dest" >> $env:GITHUB_ENV
+
+    - name: Build and package (dotnet-release.ps1 -FromTag)
+      id: release
+      if: steps.mode.outputs.release-json == 'true'
+      shell: pwsh
+      run: |
+        # builds the version of the tag that is checked out; no commit, tag or push
+        & "$env:RELEASE_TOOLS/dotnet-release.ps1" -FromTag
+
+    - name: Collect release files
+      if: steps.mode.outputs.release-json == 'true'
+      shell: pwsh
+      env:
+        MANIFEST: ${{ steps.release.outputs.manifest }}
+      run: |
+        $m = $env:MANIFEST | ConvertFrom-Json
+        $name = $m.name
+        $version = $m.version
+        New-Item -ItemType Directory -Force release-files | Out-Null
+
+        $lines = @()
+        foreach ($b in $m.builds) {
+          $debs = @($b.debs | Where-Object { $_ })
+          # a runtime with a Debian package ships the .deb; every other runtime ships a zip of its publish folder
+          foreach ($d in $debs) {
+            Copy-Item $d release-files
+            $lines += '- `' + (Split-Path $d -Leaf) + '` - Debian package (' + $b.rid + ')'
+          }
+          if (-not $debs) {
+            $zip = "$name-v$version-$($b.rid).zip"
+            Compress-Archive -Path (Get-ChildItem $b.dir).FullName -DestinationPath "release-files/$zip"
+            $lines += '- `' + $zip + '` - ' + $b.rid
+          }
+        }
+
+        $body = @("## $name v$version", '', '### Downloads') + $lines
+        $bodyPath = Join-Path $env:RUNNER_TEMP 'release-body.md'
+        $body | Set-Content $bodyPath -Encoding utf8
+
+        $pre = if ($version -match '-') { 'true' } else { 'false' }
+        "RELEASE_BODY_PATH=$bodyPath" >> $env:GITHUB_ENV
+        "RELEASE_PRERELEASE=$pre" >> $env:GITHUB_ENV
+        "RELEASE_ARTIFACT=$name-$version" >> $env:GITHUB_ENV
+        Get-ChildItem release-files | Select-Object Name, @{n='MB';e={[math]::Round($_.Length / 1MB, 2)}}
+
+    # ------------------------------------------------------------------ inline mode (no release.json)
     - name: Get project file
       id: project
+      if: steps.mode.outputs.release-json != 'true'
       shell: pwsh
       run: |
         if ("${{ inputs.project-path }}" -like "**/*") {
@@ -65,11 +153,13 @@ jobs:
         echo "path=$proj" >> $env:GITHUB_OUTPUT
         echo "name=$name" >> $env:GITHUB_OUTPUT
         echo "Found project: $name at $proj"
-    
+
     - name: Restore dependencies
+      if: steps.mode.outputs.release-json != 'true'
       run: dotnet restore "${{ steps.project.outputs.path }}"
 
     - name: Build and publish
+      if: steps.mode.outputs.release-json != 'true'
       shell: pwsh
       run: |
         $args = @(
@@ -82,7 +172,7 @@ jobs:
           '-p:DebugType=embedded'
           '-o', 'publish/'
         )
-        
+
         if ("${{ inputs.self-contained }}" -eq "true") {
           $args += '--self-contained'
           $args += '-p:IncludeNativeLibrariesForSelfExtract=true'
@@ -90,83 +180,95 @@ jobs:
         } else {
           $args += '--no-self-contained'
         }
-        
-        & dotnet $args
 
-          
+        & dotnet $args
+        if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
+
     - name: Get version from MinVer
       id: version
+      if: steps.mode.outputs.release-json != 'true'
       shell: pwsh
       run: |
-        # Find the intermediate DLL (before single-file packaging)
-        $proj = "${{ steps.project.outputs.path }}"
-        $projDir = Split-Path $proj -Parent
+        # Find the intermediate DLL (before single-file packaging). Its folder depends on the
+        # project: bin\Release\<tfm>\<rid>\ normally, artifacts\bin\<project>\release_<rid>\ when
+        # Directory.Build.props sets UseArtifactsOutput - so search the whole checkout.
+        $name = "${{ steps.project.outputs.name }}"
         $runtime = "${{ inputs.runtime }}"
-        
-        # Look in bin/Release/net10.0/{runtime}/ for the DLL
-        $dllPath = Get-ChildItem "$projDir/bin/Release/*//$runtime/*.dll" -Recurse | 
-                   Where-Object { $_.Name -eq "${{ steps.project.outputs.name }}.dll" } | 
+
+        $dllPath = Get-ChildItem -Recurse -Filter "$name.dll" -File |
+                   Where-Object { $_.FullName -match '[\\/]bin[\\/]' -and $_.FullName -notmatch '[\\/]obj[\\/]' -and $_.FullName -like "*$runtime*" } |
+                   Sort-Object LastWriteTime -Descending |
                    Select-Object -First 1 -ExpandProperty FullName
-        
+
         if (-not $dllPath) {
-          Write-Error "Could not find DLL at expected location"
-          Get-ChildItem "$projDir/bin" -Recurse -Filter "*.dll" | Select-Object FullName
+          Write-Error "Could not find $name.dll for $runtime under any bin folder"
+          Get-ChildItem -Recurse -Filter "*.dll" | Where-Object { $_.FullName -match '[\\/]bin[\\/]' } | Select-Object FullName
           exit 1
         }
-        
+
         Write-Host "Reading version from: $dllPath"
-        
+
         $version = (Get-Command $dllPath).FileVersionInfo.FileVersion
         $productVersion = (Get-Command $dllPath).FileVersionInfo.ProductVersion
-        
+
         echo "version=$version" >> $env:GITHUB_OUTPUT
         echo "product-version=$productVersion" >> $env:GITHUB_OUTPUT
-        
+
         Write-Host "File Version: $version"
         Write-Host "Product Version: $productVersion"
-    
+
     - name: Create release archive
+      id: archive
+      if: steps.mode.outputs.release-json != 'true'
       shell: pwsh
       run: |
+        $name = "${{ steps.project.outputs.name }}"
         $version = "${{ steps.version.outputs.version }}"
-        $archiveName = "${{ steps.project.outputs.name }}-v$version-${{ inputs.runtime }}.zip"
-        
-        Compress-Archive -Path publish/* -DestinationPath $archiveName
-        
-        echo "archive-name=$archiveName" >> $env:GITHUB_OUTPUT
-        
-        # Get file size
-        $size = (Get-Item $archiveName).Length / 1MB
+        $archiveName = "$name-v$version-${{ inputs.runtime }}.zip"
+
+        New-Item -ItemType Directory -Force release-files | Out-Null
+        Compress-Archive -Path publish/* -DestinationPath "release-files/$archiveName"
+
+        $size = (Get-Item "release-files/$archiveName").Length / 1MB
         Write-Host "Archive created: $archiveName ($([math]::Round($size, 2)) MB)"
-      id: archive
-    
+
+        $body = @(
+          "## $name v$version"
+          ''
+          '**Runtime:** ${{ inputs.runtime }}'
+          '**Build Configuration:** Release'
+          '**Self-Contained:** ${{ inputs.self-contained }}'
+          ''
+          '### Installation'
+          '1. Download the zip file'
+          '2. Extract to your preferred location'
+          "3. Run ``$name.exe``"
+          ''
+          '**Product Version:** ${{ steps.version.outputs.product-version }}'
+        )
+        $bodyPath = Join-Path $env:RUNNER_TEMP 'release-body.md'
+        $body | Set-Content $bodyPath -Encoding utf8
+
+        $pre = if ($version -match '-') { 'true' } else { 'false' }
+        "RELEASE_BODY_PATH=$bodyPath" >> $env:GITHUB_ENV
+        "RELEASE_PRERELEASE=$pre" >> $env:GITHUB_ENV
+        "RELEASE_ARTIFACT=$name-$version-${{ inputs.runtime }}" >> $env:GITHUB_ENV
+
+    # ------------------------------------------------------------------ both modes
     - name: Create GitHub Release
       if: inputs.create-release && startsWith(github.ref, 'refs/tags/')
-      uses: softprops/action-gh-release@v1
+      uses: softprops/action-gh-release@v2
       with:
-        files: ${{ steps.archive.outputs.archive-name }}
-        body: |
-          ## ${{ steps.project.outputs.name }} v${{ steps.version.outputs.version }}
-          
-          **Runtime:** ${{ inputs.runtime }}
-          **Build Configuration:** Release
-          **Self-Contained:** ${{ inputs.self-contained }}
-          
-          ### Installation
-          1. Download the zip file
-          2. Extract to your preferred location
-          3. Run `${{ steps.project.outputs.name }}.exe`
-          
-          **Product Version:** ${{ steps.version.outputs.product-version }}
+        files: release-files/*
+        body_path: ${{ env.RELEASE_BODY_PATH }}
         draft: false
-        prerelease: ${{ contains(steps.version.outputs.version, '-') }}
+        prerelease: ${{ env.RELEASE_PRERELEASE == 'true' }}
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    
+
     - name: Upload artifacts
       uses: actions/upload-artifact@v4
       with:
-        name: ${{ steps.project.outputs.name }}-${{ steps.version.outputs.version }}-${{ inputs.runtime }}
-        path: publish/
+        name: ${{ env.RELEASE_ARTIFACT }}
+        path: release-files/
         retention-days: 30
-  

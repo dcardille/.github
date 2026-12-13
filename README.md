@@ -1,26 +1,20 @@
-Reusable GitHub Actions Workflows
-This repository contains reusable GitHub Actions workflows for my .NET projects.
+# Reusable GitHub Actions Workflows
 
-Available Workflows
-dotnet-release.yml	# Main reusable workflow
-	Builds and releases .NET projects with automatic versioning via MinVer.
+Reusable workflows and build scripts for my .NET projects.
 
-dotnet-build.yml        # Optional: just build, no release
-	Future
+## Contents
 
-dotnet-test.yml         # Optional: run tests
-	Future
+| Path | Purpose |
+|---|---|
+| `.github/workflows/dotnet-release.yml` | Main reusable workflow: build, package and release a .NET project |
+| `.github/workflows/dotnet-build.yml` | Just build, no release (future) |
+| `.github/workflows/dotnet-test.yml` | Run tests (future) |
+| `scripts/dotnet-release.ps1` | The release/build tool, also used locally (`release.json` driven) |
+| `scripts/dotnet-release-deb.ps1` | Debian package builder used by the tool |
 
-Features:
+## Usage in your project
 
-Builds single-file executables
-Supports multiple runtimes (win-x64, linux-x64, etc.)
-Automatic versioning from Git tags
-Creates GitHub releases with downloadable artifacts
-Framework-dependent or self-contained builds
-Usage in your project:
-
-yaml
+```yaml
 # .github/workflows/release.yml
 name: Release
 
@@ -29,45 +23,79 @@ on:
     tags:
       - '*.*.*'
 
+permissions:
+  contents: write   # needed to create the release if the repository default is read-only
+
+jobs:
+  release:
+    uses: dcardille/.github/.github/workflows/dotnet-release.yml@main
+```
+
+The workflow picks one of two modes.
+
+### Mode 1: the repository has a `release.json` (recommended)
+
+The build is done by `scripts/dotnet-release.ps1 -FromTag`, the same tool used locally, so CI and a
+local release produce the same thing. Project, runtimes, single-file, self-contained, Debian packages
+and the version check all come from `release.json`; the workflow inputs `project-path`, `runtime`,
+`self-contained` and `ready-to-run` are ignored (put extra switches such as `-p:DebugType=embedded` or
+`-p:PublishReadyToRun=true` in `PublishArgs`).
+
+- `-FromTag` builds the version of the tag that was pushed (`v1.2.3` becomes `1.2.3`): no commit, tag or push.
+  The release run on your machine pushes the tag, and the tag starts this workflow.
+- The tag must match `TagPrefix` in `release.json` (default `v`).
+- Release assets: a zip of the main runtime, the `.deb` files, and a zip for every extra runtime that has no `.deb`.
+- A single job covers every runtime, so do not call the workflow once per runtime in this mode.
+- Installer and Docker sections of `release.json` are not part of the CI run (`Installer` needs Inno Setup, Docker is opt-in).
+
+### Mode 2: no `release.json`
+
+The original behavior: one runtime per call, driven by the inputs below.
+
+```yaml
 jobs:
   release-windows:
-    uses: yourusername/.github/.github/workflows/dotnet-release.yml@main
+    uses: dcardille/.github/.github/workflows/dotnet-release.yml@main
     with:
       project-path: 'src/MyApp/MyApp.csproj'
       runtime: 'win-x64'
       self-contained: false
-Parameters:
-
-Parameter	Description	Default	Required
-project-path	Path to .csproj file	**/*.csproj	No
-dotnet-version	.NET SDK version	10.0.x	No
-runtime	Target runtime (win-x64, linux-x64, etc.)	win-x64	No
-self-contained	Build as self-contained	false	No
-create-release	Create GitHub release	true	No
-Example: Multi-platform release
-
-yaml
-jobs:
-  release-windows:
-    uses: yourusername/.github/.github/workflows/dotnet-release.yml@main
-    with:
-      runtime: 'win-x64'
-  
   release-linux:
-    uses: yourusername/.github/.github/workflows/dotnet-release.yml@main
+    uses: dcardille/.github/.github/workflows/dotnet-release.yml@main
     with:
       runtime: 'linux-x64'
-Requirements
+```
+
+## Parameters
+
+| Parameter | Description | Default | Mode |
+|---|---|---|---|
+| `project-path` | Path to the `.csproj` file | `**/*.csproj` | 2 only |
+| `dotnet-version` | .NET SDK version | `10.0.x` | both |
+| `runtime` | Target runtime (win-x64, linux-x64, ...) | `win-x64` | 2 only |
+| `self-contained` | Build as self-contained | `false` | 2 only |
+| `ready-to-run` | Enable ReadyToRun compilation | `false` | 2 only |
+| `create-release` | Create a GitHub release | `true` | both |
+| `tools-ref` | Branch or tag of this repository to take `scripts/` from | `main` | 1 only |
+
+## Requirements
+
 Your .NET projects should:
 
-Use MinVer for versioning (add MinVer NuGet package)
-Use semantic version tags (e.g., 1.2.0, 2.0.0)
-Have a .csproj file
-Versioning Workflow
-Make changes and commit
-Create a tag: git tag 1.2.0
-Push tag: git push origin 1.2.0
-GitHub Actions automatically builds and creates release
-License
-MIT
+- use MinVer for versioning (add the MinVer NuGet package)
+- use semantic version tags (e.g. `1.2.0`, `v2.0.0`)
+- have a `.csproj` file
+- in mode 1, have a `release.json` in the repository root
 
+This repository must be readable by the calling repository (public, or shared through the
+organization/user setting for reusable workflows), because mode 1 checks it out to fetch `scripts/`.
+
+## Versioning workflow
+
+1. Make changes and commit.
+2. Run `dotnet-release.ps1` locally (it computes the next version, builds, tags and pushes), or tag by hand: `git tag 1.2.0` and `git push origin 1.2.0`.
+3. GitHub Actions builds the tag and creates the release.
+
+## License
+
+MIT
