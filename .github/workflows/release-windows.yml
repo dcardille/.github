@@ -1,0 +1,58 @@
+name: release-windows
+
+# Runs when the local dotnet-release.ps1 pushes a tag (v1.2.3). The tag is the version:
+# CI only builds and publishes it, it never commits, tags or pushes.
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # MinVer and -FromTag need the tags
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      # Project, runtimes, single-file and .deb settings all come from release.json.
+      # Output: publish/<tag>/win-x64 and the .deb files under publish/<tag>/linux-*/deb/<arch>
+      - name: Build and package
+        shell: pwsh
+        run: ./tools/dotnet-release.ps1 -FromTag
+
+      - name: Collect release files
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $version = $tag.Substring(1)
+          New-Item -ItemType Directory -Force release-files | Out-Null
+          Compress-Archive -Path "publish/$tag/win-x64/*" -DestinationPath "release-files/SynoBackup-$version-win-x64.zip"
+          Get-ChildItem publish -Recurse -Filter *.deb | Copy-Item -Destination release-files
+          Get-ChildItem release-files | Format-Table Name, Length
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: release-files/*
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $files = (Get-ChildItem release-files).FullName
+          $extra = if ($tag -match '-') { @('--prerelease') } else { @() }
+          gh release create $tag @files --title $tag --generate-notes @extra
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
